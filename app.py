@@ -217,6 +217,15 @@ def init_db():
             FOREIGN KEY (room_id) REFERENCES rooms(room_id)
         )
     """)
+def get_financial_year(billing_month: str) -> str:
+    """Converts 'YYYY-MM' into Indian Financial Year string like 'FY 2026-27'."""
+    year, month = map(int, str(billing_month).split("-")[:2])
+    
+    if month >= 4:
+        return f"FY {year}-{str(year + 1)[-2:]}"
+    else:
+        return f"FY {year - 1}-{str(year)[-2:]}"
+
 
     # Safely upgrade older rent_data.db files without losing data
     existing_cols = [row[1] for row in cur.execute("PRAGMA table_info(payments)").fetchall()]
@@ -290,7 +299,7 @@ with st.sidebar:
     selected_month = f"{year_choice}-{month_choice:02d}"
     st.caption(f"Viewing: **{calendar.month_name[month_choice]} {year_choice}**")
     selected_month = f"{year_choice}-{month_choice:02d}"
-    st.caption(f"Viewing: **{calendar.month_name[month_choice]} {year_choice}**")
+    
 
     st.divider()
     st.header("Backup & Controls")
@@ -854,15 +863,21 @@ with tab3:
     )
 
     st.divider()
-    st.subheader("📅 Multi-Year Rent vs. Light Bill History")
+    st.subheader("📅 Financial Year Rent vs. Light Bill History (Apr–Mar)")
+
+    def get_financial_year(billing_month: str) -> str:
+        yr, mo = map(int, str(billing_month).split("-")[:2])
+        if mo >= 4:
+            return f"FY {yr}-{str(yr + 1)[-2:]}"
+        return f"FY {yr - 1}-{str(yr)[-2:]}"
 
     if not payments_df.empty:
         all_hist = payments_df.copy()
-        all_hist["year"] = all_hist["billing_month"].str[:4]
+        all_hist["financial_year"] = all_hist["billing_month"].apply(get_financial_year)
 
-        st.markdown("### Year-wise Total Collection")
-        yearly_summary = (
-            all_hist.groupby("year", as_index=False)
+        st.markdown("### Financial Year-wise Total Collection")
+        fy_summary = (
+            all_hist.groupby("financial_year", as_index=False)
             .agg(
                 Total_Rent=("rent_amount", "sum"),
                 Total_Light_Units=("electricity_units", "sum"),
@@ -870,14 +885,20 @@ with tab3:
                 Total_Collected=("amount_paid", "sum"),
                 Net_Balance=("balance_due", "sum"),
             )
+            .sort_values("financial_year")
         )
-        st.dataframe(yearly_summary, use_container_width=True, hide_index=True)
+        st.dataframe(fy_summary, use_container_width=True, hide_index=True)
 
-        st.markdown(f"### Month-by-Month Rent vs. Light Bill ({year_choice})")
-        year_df = all_hist[all_hist["year"] == str(year_choice)]
-        if not year_df.empty:
+        current_fy = get_financial_year(selected_month)
+        fy_list = sorted(all_hist["financial_year"].dropna().unique())
+        default_idx = fy_list.index(current_fy) if current_fy in fy_list else len(fy_list) - 1
+        selected_fy = st.selectbox("Select Financial Year to View", fy_list, index=default_idx)
+
+        st.markdown(f"### Month-by-Month Rent vs. Light Bill ({selected_fy})")
+        fy_df = all_hist[all_hist["financial_year"] == selected_fy]
+        if not fy_df.empty:
             monthly_summary = (
-                year_df.groupby("billing_month", as_index=False)
+                fy_df.groupby("billing_month", as_index=False)
                 .agg(
                     Logged_Rooms=("payment_id", "count"),
                     Total_Rent=("rent_amount", "sum"),
@@ -893,17 +914,17 @@ with tab3:
                 monthly_summary.set_index("billing_month")[["Total_Rent", "Total_Light_Bill", "Total_Collected"]]
             )
         else:
-            st.info(f"No payments recorded yet for {year_choice}.")
+            st.info(f"No payments recorded yet for {selected_fy}.")
 
         st.download_button(
-            "Download ALL Years History (CSV)",
+            "Download ALL Financial Years History (CSV)",
             all_hist.to_csv(index=False).encode("utf-8"),
-            file_name="all_years_rent_history.csv",
+            file_name="all_fy_rent_history.csv",
             mime="text/csv",
             use_container_width=True,
         )
     else:
-        st.info("Once you record payments, your multi-year rent and light bill history will appear here.")
+        st.info("Once you record payments, your Financial Year rent and light bill history will appear here.")
 
 # --- TAB 4: EDIT ROOMS (AUTOMATICALLY LOGS TENANT CHANGES) ---
 with tab4:

@@ -27,8 +27,33 @@ DEFAULT_ROOMS = [
 
 st.set_page_config(page_title="Room Rent & Light Bill Manager", layout="wide")
 
-# --- MOBILE-FRIENDLY STYLING (CLEAR, TAPPABLE BUTTONS & COMPACT PADDING) ---
-st.markdown(
+# --- MOBILE-FRIENDLY STYLING (CLEAR, TAPPABLE BUTTONS & COMPACT PADDING) --
+def check_password():
+    """Locks the app with a PIN/password if APP_PASSWORD is set in st.secrets."""
+    try:
+        app_password = st.secrets.get("APP_PASSWORD", "")
+    except Exception:
+        app_password = ""
+
+    if not app_password:
+        return True
+
+    if st.session_state.get("authenticated", False):
+        return True
+
+    st.title("🔒 Room Rent & Light Bill Manager")
+    entered = st.text_input("Enter PIN / Password to unlock", type="password")
+    if st.button("Unlock", use_container_width=True):
+        if entered == app_password:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect PIN / Password.")
+    return False
+
+if not check_password():
+    st.stop()
+    markdown(
     """
     <style>
     .block-container {

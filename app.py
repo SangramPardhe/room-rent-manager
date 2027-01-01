@@ -177,11 +177,27 @@ def get_spreadsheet():
         )
         st.stop()
 
+@st.cache_resource
+def get_spreadsheet():
+    if "gcp_service_account" not in st.secrets or "SHEET_ID" not in st.secrets:
+        st.error(
+            "Missing `SHEET_ID` or `[gcp_service_account]` in Streamlit Secrets. "
+            "Open Manage app → Settings → Secrets and add them."
+        )
+        st.stop()
+
     creds_info = dict(st.secrets["gcp_service_account"])
     creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
     client = gspread.authorize(creds)
-    return client.open_by_key(str(st.secrets["SHEET_ID"]).strip())
 
+    sheet_id = str(st.secrets["SHEET_ID"]).strip()
+    try:
+        return client.open_by_key(sheet_id)
+    except Exception as e:
+        st.error(f"Google API Error: {e}")
+        st.write("Service account email:", st.secrets["gcp_service_account"].get("client_email"))
+        st.write("SHEET_ID being used:", sheet_id)
+        st.stop()  
 
 def get_or_create_ws(sh, title: str, headers: list[str]):
     try:

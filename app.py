@@ -172,7 +172,7 @@ def next_id(df: pd.DataFrame, col: str) -> int:
     return int(nums.max()) + 1 if not nums.empty else 1
 
 
-# --- 4. GOOGLE SHEETS BACKEND ---
+# --- 4. GOOGLE SHEETS BACKEND -----
 @st.cache_resource
 def get_spreadsheet():
     if "gcp_service_account" not in st.secrets or "SHEET_ID" not in st.secrets:
@@ -590,7 +590,30 @@ with tab1:
     for _, room in rooms_df.iterrows():
         rid = int(room["room_id"])
         rno = room["room_number"]
-        base_rent = float(room["base_rent"])
+        # --- ROOM CARDS ---
+    for _, room in rooms_df.iterrows():
+        rid = int(room["room_id"])
+        rno = room["room_number"]
+
+        # REPLACE the old `base_rent = float(room["base_rent"])` line with this:
+        if selected_month < "2027-01":
+            base_rent = 0.0
+        else:
+            base_rent = float(room["base_rent"])
+            if base_rent == 0:
+                prev_rent_recs = payments_df[
+                    (payments_df["room_id"] == rid)
+                    & (payments_df["billing_month"] >= "2027-01")
+                    & (payments_df["billing_month"] < selected_month)
+                    & (payments_df["rent_amount"].astype(float) > 0)
+                ]
+                if not prev_rent_recs.empty:
+                    base_rent = float(prev_rent_recs.iloc[0]["rent_amount"])
+
+        # (Keep the rest of your loop below this exactly as it is!)
+        month_rec = payments_df[
+            (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)
+        ]
 
         month_rec = payments_df[
             (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)

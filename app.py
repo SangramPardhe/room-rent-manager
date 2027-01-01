@@ -239,6 +239,9 @@ def overwrite_sheet_df(ws, df: pd.DataFrame, expected_cols: list[str]):
     rows = [expected_cols] + out.astype(str).values.tolist()
     ws.clear()
     ws.update("A1", rows, value_input_option="USER_ENTERED")
+    for k in list(st.session_state.keys()):
+        if k.startswith(("prev_", "curr_", "due_", "paid_amt_")):
+            del st.session_state[k]
     if "load_all_data_cached" in globals():
         load_all_data_cached.clear()
 
@@ -388,6 +391,9 @@ with st.sidebar:
     st.divider()
     st.header("Backup & Controls")
     if st.button("🔄 Refresh from Google Sheet", use_container_width=True):
+        for k in list(st.session_state.keys()):
+            if k.startswith(("prev_", "curr_", "due_", "paid_amt_")):
+                del st.session_state[k]
         load_all_data_cached.clear()
         st.rerun()
 

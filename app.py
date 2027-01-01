@@ -593,6 +593,17 @@ with tab1:
         rno = room["room_number"]
         base_rent = float(room["base_rent"])
 
+        # Calculate this room's exact total to collect
+        total_payable = max(base_rent + light_bill_calc + prev_due_input, 0.0)
+        balance_left = max(total_payable - amount_paid_input, 0.0)
+
+        # Show Total Payable right above / beside Save Payment
+        st.info(
+            f"💰 **Total to Take:** **₹{total_payable:,.0f}** "
+            f"*(Rent ₹{base_rent:,.0f} + Light ₹{light_bill_calc:,.0f} + Prev Due/Adv ₹{prev_due_input:,.0f})*  |  "
+            f"**Remaining Balance:** **₹{balance_left:,.0f}**"
+        )
+
         month_rec = payments_df[
             (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)
         ]
@@ -607,6 +618,8 @@ with tab1:
         due_day = get_safe_due_day(room["rent_due_day"], year_choice, month_choice)
         due_date_obj = date(year_choice, month_choice, due_day)
         days_diff = (due_date_obj - today).days
+        
+
 
         if is_paid:
             due_badge = f"📅 Due Date: **{due_date_obj.strftime('%d %b %Y')}**"
@@ -661,7 +674,7 @@ with tab1:
                     c4.success(f"✅ Fully Paid\n({rec['payment_date']})")
                 else:
                     c4.warning(f"🟡 Partial\nLeft: ₹{bal_val:,.0f}")
-
+                
                 # SAFE UNDO: Keeps meter readings, units & light bill intact!
                 if c5.button("Undo Payment", key=f"undo_{rid}_{selected_month}", use_container_width=True):
                     updated_pay = pay_raw_df.copy()

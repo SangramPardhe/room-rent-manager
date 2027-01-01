@@ -45,7 +45,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
-st.set_page_config(page_title="Room Rent & Light Bill Manager", layout="wide")
+st.set_page_config(page_title="Navnath Bhavan", layout="wide")
 
 
 # --- 1. PASSWORD / PIN LOCK ---
@@ -62,7 +62,7 @@ def check_password() -> bool:
     if not correct_pw:
         return True
 
-    st.title("🔒 Room Rent & Light Bill Manager")
+    st.title("🏠 Navnath Bhavan")
     st.caption("Enter your PIN / password to unlock.")
 
     with st.form("login_form"):

@@ -586,23 +586,11 @@ with tab1:
         "Enter **This Month Reading** and **Amount Paid Today**. "
         "Positive balance adds to next month; negative balance (extra paid) subtracts as advance next month."
     )
-
-    # --- ROOM CARDS ---
+# --- ROOM CARDS ---
     for _, room in rooms_df.iterrows():
         rid = int(room["room_id"])
         rno = room["room_number"]
         base_rent = float(room["base_rent"])
-
-        # Calculate this room's exact total to collect
-        total_payable = max(base_rent + light_bill_calc + prev_due_input, 0.0)
-        balance_left = max(total_payable - amount_paid_input, 0.0)
-
-        # Show Total Payable right above / beside Save Payment
-        st.info(
-            f"💰 **Total to Take:** **₹{total_payable:,.0f}** "
-            f"*(Rent ₹{base_rent:,.0f} + Light ₹{light_bill_calc:,.0f} + Prev Due/Adv ₹{prev_due_input:,.0f})*  |  "
-            f"**Remaining Balance:** **₹{balance_left:,.0f}**"
-        )
 
         month_rec = payments_df[
             (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)
@@ -618,8 +606,6 @@ with tab1:
         due_day = get_safe_due_day(room["rent_due_day"], year_choice, month_choice)
         due_date_obj = date(year_choice, month_choice, due_day)
         days_diff = (due_date_obj - today).days
-        
-
 
         if is_paid:
             due_badge = f"📅 Due Date: **{due_date_obj.strftime('%d %b %Y')}**"
@@ -674,7 +660,7 @@ with tab1:
                     c4.success(f"✅ Fully Paid\n({rec['payment_date']})")
                 else:
                     c4.warning(f"🟡 Partial\nLeft: ₹{bal_val:,.0f}")
-                
+
                 # SAFE UNDO: Keeps meter readings, units & light bill intact!
                 if c5.button("Undo Payment", key=f"undo_{rid}_{selected_month}", use_container_width=True):
                     updated_pay = pay_raw_df.copy()
@@ -735,6 +721,13 @@ with tab1:
                     key=f"paid_amt_{rid}_{selected_month}",
                 )
                 balance_left = total_payable - amount_paid_input
+
+                # Show Total to Take right inside the card after all inputs are calculated
+                st.info(
+                    f"💰 **Total to Take:** **₹{total_payable:,.0f}** "
+                    f"*(Rent ₹{base_rent:,.0f} + Light ₹{light_bill_calc:,.0f} + Prev Due/Adv ₹{prev_due_input:,.0f})*  |  "
+                    f"**Remaining Balance:** **₹{max(balance_left, 0.0):,.0f}**"
+                )
 
                 if curr_input < prev_input:
                     c3.error("⚠️ This month's reading cannot be less than last month's.")

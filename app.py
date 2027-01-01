@@ -1,15 +1,13 @@
 import calendar
 import hmac
-import json
-import os
-import sqlite3
 from datetime import date
 from urllib.parse import quote
+
+import gspread
 import pandas as pd
 import streamlit as st
+from google.oauth2.service_account import Credentials
 
-DB_FILE = "rent_data.db"
-ROOMS_JSON = "rooms_config.json"
 DEFAULT_RATE = 10.0
 
 DEFAULT_ROOMS = [
@@ -25,35 +23,68 @@ DEFAULT_ROOMS = [
     ("13", "Tenant 13", "919876543213", 2500, 1, 0),
 ]
 
+ROOMS_COLS = [
+    "room_id", "room_number", "tenant_name", "phone",
+    "base_rent", "rent_due_day", "security_deposit",
+]
+
+PAYMENTS_COLS = [
+    "payment_id", "room_id", "billing_month", "due_date", "rent_amount",
+    "prev_reading", "curr_reading", "electricity_units", "rate_per_unit",
+    "light_bill", "previous_due", "total_payable", "balance_due",
+    "late_fee", "amount_paid", "payment_date", "tenant_name_snapshot",
+]
+
+HISTORY_COLS = [
+    "history_id", "room_id", "tenant_name", "phone",
+    "move_in_date", "move_out_date",
+]
+
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
 st.set_page_config(page_title="Room Rent & Light Bill Manager", layout="wide")
 
-# --- MOBILE-FRIENDLY STYLING (CLEAR, TAPPABLE BUTTONS & COMPACT PADDING) --
-def check_password():
-    """Locks the app with a PIN/password if APP_PASSWORD is set in st.secrets."""
-    try:
-        app_password = st.secrets.get("APP_PASSWORD", "")
-    except Exception:
-        app_password = ""
 
-    if not app_password:
-        return True
-
+# --- 1. PASSWORD / PIN LOCK ---
+def check_password() -> bool:
+    """Returns True if unlocked, or if no APP_PASSWORD secret is configured."""
     if st.session_state.get("authenticated", False):
         return True
 
+    try:
+        correct_pw = str(st.secrets.get("APP_PASSWORD", ""))
+    except Exception:
+        return True
+
+    if not correct_pw:
+        return True
+
     st.title("🔒 Room Rent & Light Bill Manager")
-    entered = st.text_input("Enter PIN / Password to unlock", type="password")
-    if st.button("Unlock", use_container_width=True):
-        if entered == app_password:
+    st.caption("Enter your PIN / password to unlock.")
+
+    with st.form("login_form"):
+        entered = st.text_input("Password / PIN", type="password")
+        submit = st.form_submit_button("Unlock", use_container_width=True)
+
+    if submit:
+        if hmac.compare_digest(entered, correct_pw):
             st.session_state["authenticated"] = True
             st.rerun()
         else:
-            st.error("Incorrect PIN / Password.")
+            st.error("Incorrect password/PIN. Please try again.")
+
     return False
+
 
 if not check_password():
     st.stop()
-    markdown(
+
+
+# --- 2. MOBILE-FRIENDLY STYLING ---
+st.markdown(
     """
     <style>
     .block-container {
@@ -100,221 +131,231 @@ if not check_password():
 )
 
 
-def check_password():
-    """Returns True if unlocked, or if no APP_PASSWORD secret is configured."""
-    if st.session_state.get("authenticated", False):
-        return True
-
-    try:
-        correct_pw = str(st.secrets.get("APP_PASSWORD", ""))
-    except Exception:
-        # No secrets.toml file found — allow access without crashing
-        return True
-
-    if not correct_pw:
-        return True
-
-    st.title("🔒 Room Rent & Light Bill Manager")
-    st.caption("Enter your PIN / password to unlock.")
-
-    with st.form("login_form"):
-        entered = st.text_input("Password / PIN", type="password")
-        submit = st.form_submit_button("Unlock", use_container_width=True)
-
-    if submit:
-        if hmac.compare_digest(entered, correct_pw):
-            st.session_state["authenticated"] = True
-            st.rerun()
-        else:
-            st.error("Incorrect password/PIN. Please try again.")
-
-    return False
-
-
-if not check_password():
-    st.stop()
-
-
-def get_conn():
-    return sqlite3.connect(DB_FILE)
-
-
+# --- 3. HELPER FUNCTIONS ---
 def get_room_class(room_number: str) -> str:
-    n = int(room_number)
+    try:
+        n = int(str(room_number).strip())
+    except Exception:
+        return "Other"
     if n in (1, 2, 3):
         return "Class A (₹3,000)"
-    elif n in (7, 8, 9):
+    if n in (7, 8, 9):
         return "Class B (₹2,000)"
-    elif n in (10, 11, 12, 13):
+    if n in (10, 11, 12, 13):
         return "Class C (₹2,500)"
     return "Other"
 
 
 def get_safe_due_day(raw_value, year: int, month: int) -> int:
     last_day = calendar.monthrange(year, month)[1]
-    val = int(float(raw_value)) if pd.notna(raw_value) else 1
+    val = int(float(raw_value)) if pd.notna(raw_value) and str(raw_value).strip() != "" else 1
     return max(1, min(val, last_day))
 
 
-def save_rooms_to_json(conn):
-    rows = conn.execute(
-        """SELECT room_number, tenant_name, phone, base_rent, rent_due_day, security_deposit
-           FROM rooms
-           ORDER BY CAST(room_number AS INTEGER)"""
-    ).fetchall()
-    data = [
-        {
-            "room_number": r[0],
-            "tenant_name": r[1],
-            "phone": r[2],
-            "base_rent": r[3],
-            "rent_due_day": r[4],
-            "security_deposit": r[5],
-        }
-        for r in rows
-    ]
-    with open(ROOMS_JSON, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-
-def load_initial_rooms():
-    if os.path.exists(ROOMS_JSON):
-        with open(ROOMS_JSON, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return [
-            (
-                str(d["room_number"]),
-                d["tenant_name"],
-                str(d["phone"]),
-                float(d["base_rent"]),
-                max(1, min(int(d["rent_due_day"]), 30)),
-                float(d["security_deposit"]),
-            )
-            for d in data
-        ]
-    return DEFAULT_ROOMS
-
-
-def init_db():
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS rooms (
-            room_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            room_number TEXT UNIQUE NOT NULL,
-            tenant_name TEXT NOT NULL,
-            phone TEXT NOT NULL,
-            base_rent REAL NOT NULL,
-            rent_due_day INTEGER NOT NULL,
-            security_deposit REAL DEFAULT 0
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS payments (
-            payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            room_id INTEGER NOT NULL,
-            billing_month TEXT NOT NULL,
-            due_date TEXT NOT NULL,
-            rent_amount REAL NOT NULL,
-            prev_reading REAL DEFAULT 0,
-            curr_reading REAL DEFAULT 0,
-            electricity_units REAL DEFAULT 0,
-            rate_per_unit REAL DEFAULT 10.0,
-            light_bill REAL DEFAULT 0,
-            previous_due REAL DEFAULT 0,
-            total_payable REAL DEFAULT 0,
-            balance_due REAL DEFAULT 0,
-            late_fee REAL DEFAULT 0,
-            amount_paid REAL DEFAULT 0,
-            payment_date TEXT,
-            tenant_name_snapshot TEXT,
-            FOREIGN KEY (room_id) REFERENCES rooms(room_id)
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS tenant_history (
-            history_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            room_id INTEGER NOT NULL,
-            tenant_name TEXT NOT NULL,
-            phone TEXT,
-            move_in_date TEXT NOT NULL,
-            move_out_date TEXT,
-            FOREIGN KEY (room_id) REFERENCES rooms(room_id)
-        )
-    """)
 def get_financial_year(billing_month: str) -> str:
-    """Converts 'YYYY-MM' into Indian Financial Year string like 'FY 2026-27'."""
-    year, month = map(int, str(billing_month).split("-")[:2])
-    
-    if month >= 4:
-        return f"FY {year}-{str(year + 1)[-2:]}"
-    else:
-        return f"FY {year - 1}-{str(year)[-2:]}"
+    """Converts 'YYYY-MM' into Indian Financial Year string like 'FY 2026-27' (Apr–Mar)."""
+    yr, mo = map(int, str(billing_month).split("-")[:2])
+    if mo >= 4:
+        return f"FY {yr}-{str(yr + 1)[-2:]}"
+    return f"FY {yr - 1}-{str(yr)[-2:]}"
 
 
-    # Safely upgrade older rent_data.db files without losing data
-    existing_cols = [row[1] for row in cur.execute("PRAGMA table_info(payments)").fetchall()]
-    if "light_bill" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN light_bill REAL DEFAULT 0")
-        cur.execute("UPDATE payments SET light_bill = electricity_units * rate_per_unit")
-    if "prev_reading" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN prev_reading REAL DEFAULT 0")
-    if "curr_reading" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN curr_reading REAL DEFAULT 0")
-    if "previous_due" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN previous_due REAL DEFAULT 0")
-    if "total_payable" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN total_payable REAL DEFAULT 0")
-        cur.execute("UPDATE payments SET total_payable = amount_paid")
-    if "balance_due" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN balance_due REAL DEFAULT 0")
-    if "tenant_name_snapshot" not in existing_cols:
-        cur.execute("ALTER TABLE payments ADD COLUMN tenant_name_snapshot TEXT")
+def next_id(df: pd.DataFrame, col: str) -> int:
+    if df.empty or col not in df.columns:
+        return 1
+    nums = pd.to_numeric(df[col], errors="coerce").dropna()
+    return int(nums.max()) + 1 if not nums.empty else 1
 
-    cur.execute("SELECT COUNT(*) FROM rooms")
-    if cur.fetchone()[0] == 0:
-        cur.executemany(
-            """INSERT INTO rooms
-               (room_number, tenant_name, phone, base_rent, rent_due_day, security_deposit)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            load_initial_rooms(),
+
+# --- 4. GOOGLE SHEETS BACKEND ---
+@st.cache_resource
+def get_spreadsheet():
+    if "gcp_service_account" not in st.secrets or "SHEET_ID" not in st.secrets:
+        st.error(
+            "Missing `SHEET_ID` or `[gcp_service_account]` in Streamlit Secrets. "
+            "Open Manage app → Settings → Secrets and add them."
         )
-        conn.commit()
-        save_rooms_to_json(conn)
+        st.stop()
 
-    # Seed tenant_history for any existing rooms that don't have an active record yet
-    today_str = str(date.today())
-    rooms_rows = cur.execute("SELECT room_id, tenant_name, phone FROM rooms").fetchall()
-    for r_id, t_name, t_phone in rooms_rows:
-        cur.execute(
-            "SELECT COUNT(*) FROM tenant_history WHERE room_id = ?", (r_id,)
-        )
-        if cur.fetchone()[0] == 0:
-            cur.execute(
-                """INSERT INTO tenant_history (room_id, tenant_name, phone, move_in_date, move_out_date)
-                   VALUES (?, ?, ?, ?, NULL)""",
-                (r_id, t_name, t_phone, today_str),
-            )
-
-    conn.commit()
-    conn.close()
+    creds_info = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
+    client = gspread.authorize(creds)
+    return client.open_by_key(str(st.secrets["SHEET_ID"]).strip())
 
 
-init_db()
+def get_or_create_ws(sh, title: str, headers: list[str]):
+    try:
+        ws = sh.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=title, rows=1000, cols=len(headers) + 2)
+        ws.append_row(headers, value_input_option="USER_ENTERED")
+        return ws
+
+    existing_headers = ws.row_values(1)
+    if not existing_headers:
+        ws.append_row(headers, value_input_option="USER_ENTERED")
+    return ws
+
+
+def read_sheet_df(ws, expected_cols: list[str]) -> pd.DataFrame:
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return pd.DataFrame(columns=expected_cols)
+
+    headers = [h.strip() for h in values[0]]
+    rows = values[1:]
+    df = pd.DataFrame(rows, columns=headers)
+    for c in expected_cols:
+        if c not in df.columns:
+            df[c] = ""
+    return df[expected_cols]
+
+
+def overwrite_sheet_df(ws, df: pd.DataFrame, expected_cols: list[str]):
+    out = df.copy()
+    for c in expected_cols:
+        if c not in out.columns:
+            out[c] = ""
+    out = out[expected_cols].fillna("")
+    rows = [expected_cols] + out.astype(str).values.tolist()
+    ws.clear()
+    ws.update("A1", rows, value_input_option="USER_ENTERED")
+
+
+def cast_dataframes(rooms_raw: pd.DataFrame, pay_raw: pd.DataFrame, hist_raw: pd.DataFrame):
+    rooms_df = rooms_raw.copy()
+    for col in ["room_id", "rent_due_day"]:
+        rooms_df[col] = pd.to_numeric(rooms_df[col], errors="coerce").fillna(1).astype(int)
+    for col in ["base_rent", "security_deposit"]:
+        rooms_df[col] = pd.to_numeric(rooms_df[col], errors="coerce").fillna(0.0)
+    rooms_df["room_number"] = rooms_df["room_number"].astype(str).str.strip()
+    rooms_df["tenant_name"] = rooms_df["tenant_name"].astype(str).str.strip()
+    rooms_df["phone"] = rooms_df["phone"].astype(str).str.strip()
+    rooms_df["_sort"] = pd.to_numeric(rooms_df["room_number"], errors="coerce").fillna(9999)
+    rooms_df = rooms_df.sort_values("_sort").drop(columns=["_sort"]).reset_index(drop=True)
+
+    pay_df = pay_raw.copy()
+    for col in ["payment_id", "room_id"]:
+        pay_df[col] = pd.to_numeric(pay_df[col], errors="coerce").fillna(0).astype(int)
+    for col in [
+        "rent_amount", "prev_reading", "curr_reading", "electricity_units",
+        "rate_per_unit", "light_bill", "previous_due", "total_payable",
+        "balance_due", "late_fee", "amount_paid",
+    ]:
+        pay_df[col] = pd.to_numeric(pay_df[col], errors="coerce").fillna(0.0)
+    for col in ["billing_month", "due_date", "payment_date", "tenant_name_snapshot"]:
+        pay_df[col] = pay_df[col].astype(str).str.strip()
+
+    hist_df = hist_raw.copy()
+    for col in ["history_id", "room_id"]:
+        hist_df[col] = pd.to_numeric(hist_df[col], errors="coerce").fillna(0).astype(int)
+    for col in ["tenant_name", "phone", "move_in_date", "move_out_date"]:
+        hist_df[col] = hist_df[col].astype(str).str.strip()
+
+    return rooms_df, pay_df, hist_df
+
+
+def load_all_data():
+    sh = get_spreadsheet()
+    ws_rooms = get_or_create_ws(sh, "rooms", ROOMS_COLS)
+    ws_pay = get_or_create_ws(sh, "payments", PAYMENTS_COLS)
+    ws_hist = get_or_create_ws(sh, "tenant_history", HISTORY_COLS)
+
+    rooms_raw = read_sheet_df(ws_rooms, ROOMS_COLS)
+    pay_raw = read_sheet_df(ws_pay, PAYMENTS_COLS)
+    hist_raw = read_sheet_df(ws_hist, HISTORY_COLS)
+
+    # Seed default 10 rooms once if the Google Sheet is brand new & empty
+    if rooms_raw.empty:
+        seed_rows = [
+            {
+                "room_id": idx + 1,
+                "room_number": r[0],
+                "tenant_name": r[1],
+                "phone": r[2],
+                "base_rent": r[3],
+                "rent_due_day": r[4],
+                "security_deposit": r[5],
+            }
+            for idx, r in enumerate(DEFAULT_ROOMS)
+        ]
+        rooms_raw = pd.DataFrame(seed_rows)
+        overwrite_sheet_df(ws_rooms, rooms_raw, ROOMS_COLS)
+
+        today_str = str(date.today())
+        hist_seed = [
+            {
+                "history_id": idx + 1,
+                "room_id": idx + 1,
+                "tenant_name": r[1],
+                "phone": r[2],
+                "move_in_date": today_str,
+                "move_out_date": "",
+            }
+            for idx, r in enumerate(DEFAULT_ROOMS)
+        ]
+        hist_raw = pd.DataFrame(hist_seed)
+        overwrite_sheet_df(ws_hist, hist_raw, HISTORY_COLS)
+
+    rooms_df, pay_df, hist_df = cast_dataframes(rooms_raw, pay_raw, hist_raw)
+    return ws_rooms, ws_pay, ws_hist, rooms_df, pay_df, hist_df
+
+
+ws_rooms, ws_pay, ws_hist, rooms_df, pay_raw_df, hist_raw_df = load_all_data()
+
+# Enrich payments with current room_number, tenant_name, phone
+if not pay_raw_df.empty and not rooms_df.empty:
+    payments_df = pay_raw_df.merge(
+        rooms_df[["room_id", "room_number", "tenant_name", "phone"]].rename(
+            columns={"tenant_name": "current_tenant_name"}
+        ),
+        on="room_id",
+        how="left",
+    )
+    payments_df["tenant_name"] = payments_df.apply(
+        lambda r: r["tenant_name_snapshot"] if str(r["tenant_name_snapshot"]).strip() else r["current_tenant_name"],
+        axis=1,
+    )
+    payments_df["_rsort"] = pd.to_numeric(payments_df["room_number"], errors="coerce").fillna(9999)
+    payments_df = (
+        payments_df.sort_values(["billing_month", "due_date", "_rsort"], ascending=[False, False, True])
+        .drop(columns=["_rsort"])
+        .reset_index(drop=True)
+    )
+else:
+    payments_df = pay_raw_df.copy()
+    for extra in ["room_number", "current_tenant_name", "phone", "tenant_name"]:
+        payments_df[extra] = pd.Series(dtype=str)
+
+# Enrich tenant_history with room_number
+if not hist_raw_df.empty and not rooms_df.empty:
+    tenant_hist_df = hist_raw_df.merge(
+        rooms_df[["room_id", "room_number"]],
+        on="room_id",
+        how="left",
+    )
+    tenant_hist_df["_rsort"] = pd.to_numeric(tenant_hist_df["room_number"], errors="coerce").fillna(9999)
+    tenant_hist_df = (
+        tenant_hist_df.sort_values(["_rsort", "move_in_date"], ascending=[True, False])
+        .drop(columns=["_rsort"])
+        .reset_index(drop=True)
+    )
+else:
+    tenant_hist_df = hist_raw_df.copy()
+    tenant_hist_df["room_number"] = pd.Series(dtype=str)
+
+rooms_df["room_class"] = rooms_df["room_number"].apply(get_room_class)
+
+
+# --- 5. APP TITLE & SIDEBAR ---
 st.title("🏠 Room Rent & Light Bill Manager")
-
 today = date.today()
 
-# --- SIDEBAR: YEAR/MONTH DROPDOWN + ONE-CLICK DB BACKUP ---
 with st.sidebar:
     st.header("Billing Period")
     year_list = [2026, 2027, 2028, 2029, 2030]
-    default_index = year_list.index(today.year) if today.year in year_list else 0
-    year_choice = st.selectbox(
-        "Year",
-        year_list,
-        index=default_index,
-    )
+    default_idx = year_list.index(today.year) if today.year in year_list else 0
+    year_choice = st.selectbox("Year", year_list, index=default_idx)
     month_choice = st.selectbox(
         "Month",
         list(range(1, 13)),
@@ -323,26 +364,22 @@ with st.sidebar:
     )
     selected_month = f"{year_choice}-{month_choice:02d}"
     st.caption(f"Viewing: **{calendar.month_name[month_choice]} {year_choice}**")
-    selected_month = f"{year_choice}-{month_choice:02d}"
-    
 
     st.divider()
     st.header("Backup & Controls")
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, "rb") as db_f:
-            st.download_button(
-                label="💾 Backup Database (rent_data.db)",
-                data=db_f.read(),
-                file_name=f"rent_data_backup_{today}.db",
-                mime="application/octet-stream",
-                use_container_width=True,
-            )
+    if st.button("🔄 Refresh from Google Sheet", use_container_width=True):
+        st.rerun()
+
+    st.download_button(
+        label="💾 Backup Payments (CSV)",
+        data=pay_raw_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"payments_backup_{today}.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
 
     if st.button("🗑️ Clear All Payments", use_container_width=True):
-        conn = get_conn()
-        conn.execute("DELETE FROM payments")
-        conn.commit()
-        conn.close()
+        overwrite_sheet_df(ws_pay, pd.DataFrame(columns=PAYMENTS_COLS), PAYMENTS_COLS)
         st.success("All payment records cleared. Your rooms and tenant history are kept safe!")
         st.rerun()
 
@@ -357,7 +394,9 @@ with st.sidebar:
             st.session_state["authenticated"] = False
             st.rerun()
 
-    st.caption(f"Rate: ₹{DEFAULT_RATE:.0f}/unit | Room edits sync to `{ROOMS_JSON}`.")
+    st.caption(f"Rate: ₹{DEFAULT_RATE:.0f}/unit | Synced live to Google Sheets.")
+
+prev_m_str = f"{year_choice - 1}-12" if month_choice == 1 else f"{year_choice}-{month_choice - 1:02d}"
 
 tab1, tab2, tab3, tab4 = st.tabs(
     [
@@ -368,56 +407,23 @@ tab1, tab2, tab3, tab4 = st.tabs(
     ]
 )
 
-conn = get_conn()
-rooms_df = pd.read_sql("SELECT * FROM rooms ORDER BY CAST(room_number AS INTEGER)", conn)
-payments_df = pd.read_sql(
-    """SELECT p.*, r.room_number, r.tenant_name AS current_tenant_name, r.phone
-       FROM payments p
-       JOIN rooms r ON p.room_id = r.room_id
-       ORDER BY p.billing_month DESC, p.due_date DESC, CAST(r.room_number AS INTEGER)""",
-    conn,
-)
-tenant_hist_df = pd.read_sql(
-    """SELECT h.*, r.room_number
-       FROM tenant_history h
-       JOIN rooms r ON h.room_id = r.room_id
-       ORDER BY CAST(r.room_number AS INTEGER), h.move_in_date DESC""",
-    conn,
-)
-conn.close()
-
-# Use the saved snapshot tenant name for past payments so old records keep the right tenant's name
-if not payments_df.empty:
-    payments_df["tenant_name"] = payments_df["tenant_name_snapshot"].fillna(
-        payments_df["current_tenant_name"]
-    )
-else:
-    payments_df["tenant_name"] = pd.Series(dtype=str)
-
-rooms_df["room_class"] = rooms_df["room_number"].apply(get_room_class)
-
-if month_choice == 1:
-    prev_m_str = f"{year_choice - 1}-12"
-else:
-    prev_m_str = f"{year_choice}-{month_choice - 1:02d}"
-
-# --- TAB 1: DUE DATE SUMMARY + QUICK READING TABLE + ROOM CARDS ---
+# --- TAB 1: SUMMARY + INSTANT METER READING SAVER + ROOM CARDS ---
 with tab1:
     st.subheader(f"Billing & Payment Status — {calendar.month_name[month_choice]} {year_choice}")
 
-    # Pre-calculate due date summary for the top bar
     overdue_count = 0
     due_today_count = 0
     upcoming_count = 0
-    logged_count = 0
+    paid_count = 0
 
     for _, r_row in rooms_df.iterrows():
         r_id = int(r_row["room_id"])
-        rec_exists = not payments_df[
+        rec_df = payments_df[
             (payments_df["room_id"] == r_id) & (payments_df["billing_month"] == selected_month)
-        ].empty
-        if rec_exists:
-            logged_count += 1
+        ]
+        is_paid = (not rec_df.empty) and bool(str(rec_df.iloc[0]["payment_date"]).strip())
+        if is_paid:
+            paid_count += 1
         else:
             d_day = get_safe_due_day(r_row["rent_due_day"], year_choice, month_choice)
             d_obj = date(year_choice, month_choice, d_day)
@@ -433,25 +439,36 @@ with tab1:
     s1.metric("🔴 Overdue", overdue_count)
     s2.metric("🟠 Due Today", due_today_count)
     s3.metric("🟢 Upcoming", upcoming_count)
-    s4.metric("✅ Paid / Logged", f"{logged_count} / {len(rooms_df)}")
+    s4.metric("✅ Paid / Logged", f"{paid_count} / {len(rooms_df)}")
 
-    # --- QUICK METER READING ENTRY TABLE (ALL 10 ROOMS AT ONCE) ---
-    with st.expander("⚡ Quick Meter Reading Entry (All 10 Rooms at Once)", expanded=False):
-        st.caption("Type only **This Month Reading** for each room, then tap **Apply These Readings** to fill all cards below.")
+    # --- QUICK METER READING ENTRY (EDITABLE LAST + CURRENT, SAVES DIRECTLY TO GOOGLE SHEET) ---
+    with st.expander("⚡ Quick Meter Reading Entry (All Rooms at Once)", expanded=False):
+        st.caption(
+            "Edit **Last Reading** or **This Month Reading** for any room. "
+            "Tap **Save All Readings & Light Bills** to store them immediately in your Google Sheet—even before rent is paid."
+        )
         quick_rows = []
         for _, r_row in rooms_df.iterrows():
             q_rid = int(r_row["room_id"])
-            prev_recs = payments_df[
-                (payments_df["room_id"] == q_rid) & (payments_df["billing_month"] < selected_month)
+            cur_m_rec = pay_raw_df[
+                (pay_raw_df["room_id"] == q_rid) & (pay_raw_df["billing_month"] == selected_month)
             ]
-            last_r = float(prev_recs.iloc[0]["curr_reading"]) if not prev_recs.empty else 0.0
-            saved_curr = float(st.session_state.get(f"curr_{q_rid}_{selected_month}", last_r))
+            if not cur_m_rec.empty:
+                last_r = float(cur_m_rec.iloc[0]["prev_reading"])
+                curr_r = float(cur_m_rec.iloc[0]["curr_reading"])
+            else:
+                prev_recs = pay_raw_df[
+                    (pay_raw_df["room_id"] == q_rid) & (pay_raw_df["billing_month"] < selected_month)
+                ].sort_values("billing_month", ascending=False)
+                last_r = float(prev_recs.iloc[0]["curr_reading"]) if not prev_recs.empty else 0.0
+                curr_r = float(st.session_state.get(f"curr_{q_rid}_{selected_month}", last_r))
+
             quick_rows.append({
                 "room_id": q_rid,
                 "Room": f"Room {r_row['room_number']}",
                 "Tenant": r_row["tenant_name"],
                 "Last Reading": last_r,
-                "This Month Reading": saved_curr,
+                "This Month Reading": curr_r,
             })
 
         quick_df = pd.DataFrame(quick_rows)
@@ -459,32 +476,97 @@ with tab1:
             quick_df,
             hide_index=True,
             use_container_width=True,
-            disabled=["room_id", "Room", "Tenant", "Last Reading"],
+            disabled=["room_id", "Room", "Tenant"],
             key=f"quick_editor_{selected_month}",
         )
 
-        # Live preview of units & light bill
-        edited_quick["Units"] = (edited_quick["This Month Reading"] - edited_quick["Last Reading"]).clip(lower=0)
-        edited_quick["Light Bill (₹)"] = edited_quick["Units"] * DEFAULT_RATE
-        st.dataframe(
-            edited_quick[["Room", "Last Reading", "This Month Reading", "Units", "Light Bill (₹)"]],
-            hide_index=True,
-            use_container_width=True,
-        )
+        if not edited_quick.empty and {"This Month Reading", "Last Reading"}.issubset(edited_quick.columns):
+            edited_quick["Last Reading"] = pd.to_numeric(edited_quick["Last Reading"], errors="coerce").fillna(0.0)
+            edited_quick["This Month Reading"] = pd.to_numeric(edited_quick["This Month Reading"], errors="coerce").fillna(0.0)
+            edited_quick["Units"] = (edited_quick["This Month Reading"] - edited_quick["Last Reading"]).clip(lower=0.0)
+            edited_quick["Light Bill (₹)"] = edited_quick["Units"] * DEFAULT_RATE
 
-        if st.button("⚡ Apply These Readings to Room Cards Below", use_container_width=True):
-            for _, q_row in edited_quick.iterrows():
-                q_rid = int(q_row["room_id"])
-                st.session_state[f"prev_{q_rid}_{selected_month}"] = float(q_row["Last Reading"])
-                st.session_state[f"curr_{q_rid}_{selected_month}"] = float(q_row["This Month Reading"])
-            st.success("Readings applied! Now just tap **Save Payment** on each room as tenants pay.")
-            st.rerun()
+            st.dataframe(
+                edited_quick[["Room", "Tenant", "Last Reading", "This Month Reading", "Units", "Light Bill (₹)"]],
+                hide_index=True,
+                use_container_width=True,
+            )
+
+            q_col1, q_col2 = st.columns(2)
+            if q_col1.button("💾 Save All Readings & Light Bills", type="primary", use_container_width=True):
+                updated_pay = pay_raw_df.copy()
+                for _, q_row in edited_quick.iterrows():
+                    q_rid = int(q_row["room_id"])
+                    r_info = rooms_df[rooms_df["room_id"] == q_rid].iloc[0]
+                    base_r = float(r_info["base_rent"])
+                    p_read = float(q_row["Last Reading"])
+                    c_read = float(q_row["This Month Reading"])
+                    units_u = max(c_read - p_read, 0.0)
+                    lb_amt = units_u * DEFAULT_RATE
+
+                    st.session_state[f"prev_{q_rid}_{selected_month}"] = p_read
+                    st.session_state[f"curr_{q_rid}_{selected_month}"] = c_read
+
+                    mask = (updated_pay["room_id"] == q_rid) & (updated_pay["billing_month"] == selected_month)
+                    if mask.any():
+                        idx = updated_pay[mask].index[0]
+                        prev_due_v = float(updated_pay.loc[idx, "previous_due"])
+                        amt_paid_v = float(updated_pay.loc[idx, "amount_paid"])
+                        tot_pay = max(base_r + lb_amt + prev_due_v, 0.0)
+                        bal_due = tot_pay - amt_paid_v
+                        updated_pay.loc[idx, [
+                            "prev_reading", "curr_reading", "electricity_units",
+                            "rate_per_unit", "light_bill", "total_payable", "balance_due",
+                        ]] = [p_read, c_read, units_u, DEFAULT_RATE, lb_amt, tot_pay, bal_due]
+                    else:
+                        due_d = get_safe_due_day(r_info["rent_due_day"], year_choice, month_choice)
+                        due_dt_str = f"{selected_month}-{due_d:02d}"
+                        prev_m_rec = pay_raw_df[
+                            (pay_raw_df["room_id"] == q_rid) & (pay_raw_df["billing_month"] == prev_m_str)
+                        ]
+                        auto_prev_d = float(prev_m_rec.iloc[0]["balance_due"]) if not prev_m_rec.empty else base_r
+                        tot_pay = max(base_r + lb_amt + auto_prev_d, 0.0)
+                        new_row = {
+                            "payment_id": next_id(updated_pay, "payment_id"),
+                            "room_id": q_rid,
+                            "billing_month": selected_month,
+                            "due_date": due_dt_str,
+                            "rent_amount": base_r,
+                            "prev_reading": p_read,
+                            "curr_reading": c_read,
+                            "electricity_units": units_u,
+                            "rate_per_unit": DEFAULT_RATE,
+                            "light_bill": lb_amt,
+                            "previous_due": auto_prev_d,
+                            "total_payable": tot_pay,
+                            "balance_due": tot_pay,
+                            "late_fee": 0.0,
+                            "amount_paid": 0.0,
+                            "payment_date": "",
+                            "tenant_name_snapshot": r_info["tenant_name"],
+                        }
+                        updated_pay = pd.concat([updated_pay, pd.DataFrame([new_row])], ignore_index=True)
+
+                overwrite_sheet_df(ws_pay, updated_pay, PAYMENTS_COLS)
+                st.success("All meter readings & light bills saved to Google Sheets!")
+                st.rerun()
+
+            if q_col2.button("⚡ Apply to Room Cards Only", use_container_width=True):
+                for _, q_row in edited_quick.iterrows():
+                    q_rid = int(q_row["room_id"])
+                    st.session_state[f"prev_{q_rid}_{selected_month}"] = float(q_row["Last Reading"])
+                    st.session_state[f"curr_{q_rid}_{selected_month}"] = float(q_row["This Month Reading"])
+                st.success("Readings applied to room cards below!")
+                st.rerun()
+        else:
+            st.info("No room records found yet. Add rooms in the Edit Rooms tab.")
 
     st.caption(
         "Enter **This Month Reading** and **Amount Paid Today**. "
         "Positive balance adds to next month; negative balance (extra paid) subtracts as advance next month."
     )
 
+    # --- ROOM CARDS ---
     for _, room in rooms_df.iterrows():
         rid = int(room["room_id"])
         rno = room["room_number"]
@@ -493,7 +575,8 @@ with tab1:
         month_rec = payments_df[
             (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)
         ]
-        is_logged = not month_rec.empty
+        has_reading_row = not month_rec.empty
+        is_paid = has_reading_row and bool(str(month_rec.iloc[0]["payment_date"]).strip())
 
         prev_recs = payments_df[
             (payments_df["room_id"] == rid) & (payments_df["billing_month"] < selected_month)
@@ -504,7 +587,7 @@ with tab1:
         due_date_obj = date(year_choice, month_choice, due_day)
         days_diff = (due_date_obj - today).days
 
-        if is_logged:
+        if is_paid:
             due_badge = f"📅 Due Date: **{due_date_obj.strftime('%d %b %Y')}**"
         elif days_diff < 0:
             due_badge = f"📅 Due: **{due_date_obj.strftime('%d %b %Y')}** (🔴 Overdue by **{abs(days_diff)} days**)"
@@ -523,15 +606,15 @@ with tab1:
                 f"{due_badge}"
             )
 
-            if is_logged:
+            if is_paid:
                 rec = month_rec.iloc[0]
                 p_read = float(rec["prev_reading"])
                 c_read = float(rec["curr_reading"])
                 units_val = float(rec["electricity_units"])
                 lb_val = float(rec["light_bill"])
-                prev_due_val = float(rec["previous_due"]) if pd.notna(rec["previous_due"]) else 0.0
+                prev_due_val = float(rec["previous_due"])
                 paid_val = float(rec["amount_paid"])
-                bal_val = float(rec["balance_due"]) if pd.notna(rec["balance_due"]) else 0.0
+                bal_val = float(rec["balance_due"])
 
                 c2.write(
                     f"Reading: **{p_read:.0f} → {c_read:.0f}**\n\n"
@@ -558,32 +641,43 @@ with tab1:
                 else:
                     c4.warning(f"🟡 Partial\nLeft: ₹{bal_val:,.0f}")
 
-                if c5.button("Undo / Edit", key=f"undo_{rid}_{selected_month}", use_container_width=True):
-                    conn = get_conn()
-                    conn.execute("DELETE FROM payments WHERE payment_id=?", (int(rec["payment_id"]),))
-                    conn.commit()
-                    conn.close()
+                # SAFE UNDO: Keeps meter readings, units & light bill intact!
+                if c5.button("Undo Payment", key=f"undo_{rid}_{selected_month}", use_container_width=True):
+                    updated_pay = pay_raw_df.copy()
+                    mask = updated_pay["payment_id"] == int(rec["payment_id"])
+                    if mask.any():
+                        idx = updated_pay[mask].index[0]
+                        updated_pay.loc[idx, "amount_paid"] = 0.0
+                        updated_pay.loc[idx, "payment_date"] = ""
+                        updated_pay.loc[idx, "balance_due"] = float(updated_pay.loc[idx, "total_payable"])
+                        overwrite_sheet_df(ws_pay, updated_pay, PAYMENTS_COLS)
+                    st.info(f"Payment undone for Room {rno}. Meter readings & light bill are kept safe!")
                     st.rerun()
             else:
-                prev_month_rec = payments_df[
-                    (payments_df["room_id"] == rid) & (payments_df["billing_month"] == prev_m_str)
-                ]
-                if prev_month_rec.empty:
-                    auto_prev_due = base_rent
+                if has_reading_row:
+                    rec = month_rec.iloc[0]
+                    default_prev = float(rec["prev_reading"])
+                    default_curr = float(rec["curr_reading"])
+                    auto_prev_due = float(rec["previous_due"])
                 else:
-                    auto_prev_due = float(prev_month_rec.iloc[0]["balance_due"])
+                    default_prev = float(st.session_state.get(f"prev_{rid}_{selected_month}", auto_prev_reading))
+                    default_curr = float(st.session_state.get(f"curr_{rid}_{selected_month}", default_prev))
+                    prev_m_rec = payments_df[
+                        (payments_df["room_id"] == rid) & (payments_df["billing_month"] == prev_m_str)
+                    ]
+                    auto_prev_due = float(prev_m_rec.iloc[0]["balance_due"]) if not prev_m_rec.empty else base_rent
 
                 prev_input = c2.number_input(
                     "Last Month Reading",
                     min_value=0.0,
-                    value=auto_prev_reading,
+                    value=default_prev,
                     step=1.0,
                     key=f"prev_{rid}_{selected_month}",
                 )
                 curr_input = c2.number_input(
                     "This Month Reading",
                     min_value=0.0,
-                    value=auto_prev_reading,
+                    value=default_curr,
                     step=1.0,
                     key=f"curr_{rid}_{selected_month}",
                 )
@@ -624,7 +718,10 @@ with tab1:
                         f"{bal_text}"
                     )
 
-                c4.warning("⏳ Not Paid")
+                if has_reading_row:
+                    c4.info("📝 Reading Saved\n⏳ Not Paid")
+                else:
+                    c4.warning("⏳ Not Paid")
 
                 if c5.button(
                     "Save Payment",
@@ -633,35 +730,46 @@ with tab1:
                     key=f"pay_{rid}_{selected_month}",
                     use_container_width=True,
                 ):
-                    due_dt_str = f"{selected_month}-{due_day:02d}"
-                    conn = get_conn()
-                    conn.execute(
-                        """INSERT INTO payments
-                        (room_id, billing_month, due_date, rent_amount, prev_reading, curr_reading,
-                         electricity_units, rate_per_unit, light_bill, previous_due, total_payable,
-                         balance_due, late_fee, amount_paid, payment_date, tenant_name_snapshot)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            rid,
-                            selected_month,
-                            due_dt_str,
-                            base_rent,
-                            prev_input,
-                            curr_input,
-                            units_used,
-                            DEFAULT_RATE,
-                            light_bill_calc,
-                            prev_due_input,
-                            total_payable,
-                            balance_left,
-                            0.0,
-                            amount_paid_input,
-                            str(today),
-                            room["tenant_name"],
-                        ),
-                    )
-                    conn.commit()
-                    conn.close()
+                    updated_pay = pay_raw_df.copy()
+                    mask = (updated_pay["room_id"] == rid) & (updated_pay["billing_month"] == selected_month)
+                    if mask.any():
+                        idx = updated_pay[mask].index[0]
+                        updated_pay.loc[idx, [
+                            "prev_reading", "curr_reading", "electricity_units",
+                            "rate_per_unit", "light_bill", "previous_due",
+                            "total_payable", "balance_due", "amount_paid",
+                            "payment_date", "tenant_name_snapshot",
+                        ]] = [
+                            prev_input, curr_input, units_used,
+                            DEFAULT_RATE, light_bill_calc, prev_due_input,
+                            total_payable, balance_left, amount_paid_input,
+                            str(today), room["tenant_name"],
+                        ]
+                    else:
+                        due_dt_str = f"{selected_month}-{due_day:02d}"
+                        new_row = {
+                            "payment_id": next_id(updated_pay, "payment_id"),
+                            "room_id": rid,
+                            "billing_month": selected_month,
+                            "due_date": due_dt_str,
+                            "rent_amount": base_rent,
+                            "prev_reading": prev_input,
+                            "curr_reading": curr_input,
+                            "electricity_units": units_used,
+                            "rate_per_unit": DEFAULT_RATE,
+                            "light_bill": light_bill_calc,
+                            "previous_due": prev_due_input,
+                            "total_payable": total_payable,
+                            "balance_due": balance_left,
+                            "late_fee": 0.0,
+                            "amount_paid": amount_paid_input,
+                            "payment_date": str(today),
+                            "tenant_name_snapshot": room["tenant_name"],
+                        }
+                        updated_pay = pd.concat([updated_pay, pd.DataFrame([new_row])], ignore_index=True)
+
+                    overwrite_sheet_df(ws_pay, updated_pay, PAYMENTS_COLS)
+                    st.success(f"Payment saved for Room {rno}!")
                     st.rerun()
 
                 msg = (
@@ -672,6 +780,7 @@ with tab1:
                 )
                 wa_link = f"https://wa.me/{room['phone']}?text={quote(msg)}"
                 c5.link_button("WhatsApp", wa_link, use_container_width=True)
+
 
 # --- TAB 2: PARTICULAR ROOM ANALYSIS & TENANT CHANGE HISTORY ---
 with tab2:
@@ -703,7 +812,7 @@ with tab2:
     st.markdown(f"### 👥 Tenant Timeline for Room {sel_room_no}")
     if not room_ten_df.empty:
         disp_ten = room_ten_df[["tenant_name", "phone", "move_in_date", "move_out_date"]].copy()
-        disp_ten["move_out_date"] = disp_ten["move_out_date"].fillna("Present (Current Tenant)")
+        disp_ten["move_out_date"] = disp_ten["move_out_date"].replace("", "Present (Current Tenant)")
         disp_ten.columns = ["Tenant Name", "Phone", "From Date", "To Date"]
         st.dataframe(disp_ten, use_container_width=True, hide_index=True)
     else:
@@ -717,18 +826,9 @@ with tab2:
         st.dataframe(
             room_pay_df[
                 [
-                    "billing_month",
-                    "tenant_name",
-                    "rent_amount",
-                    "prev_reading",
-                    "curr_reading",
-                    "electricity_units",
-                    "light_bill",
-                    "previous_due",
-                    "total_payable",
-                    "amount_paid",
-                    "balance_due",
-                    "payment_date",
+                    "billing_month", "tenant_name", "rent_amount", "prev_reading",
+                    "curr_reading", "electricity_units", "light_bill", "previous_due",
+                    "total_payable", "amount_paid", "balance_due", "payment_date",
                 ]
             ],
             use_container_width=True,
@@ -740,8 +840,8 @@ with tab2:
     st.divider()
     st.subheader("👤 Particular Tenant Payment History")
     all_tenant_names = sorted(
-        set(tenant_hist_df["tenant_name"].dropna().tolist())
-        | set(payments_df["tenant_name"].dropna().tolist())
+        set(tenant_hist_df["tenant_name"].replace("", pd.NA).dropna().tolist())
+        | set(payments_df["tenant_name"].replace("", pd.NA).dropna().tolist())
     )
     if all_tenant_names:
         picked_tenant = st.selectbox("Select Tenant Name (Current or Past)", all_tenant_names)
@@ -750,7 +850,7 @@ with tab2:
 
         if not t_stay.empty:
             for _, row in t_stay.iterrows():
-                end_txt = row["move_out_date"] if pd.notna(row["move_out_date"]) else "Present"
+                end_txt = row["move_out_date"] if str(row["move_out_date"]).strip() else "Present"
                 st.info(f"Room **{row['room_number']}** — Stay period: **{row['move_in_date']}** to **{end_txt}**")
 
         if not t_pay.empty:
@@ -765,16 +865,9 @@ with tab2:
             st.dataframe(
                 t_pay[
                     [
-                        "billing_month",
-                        "room_number",
-                        "rent_amount",
-                        "electricity_units",
-                        "light_bill",
-                        "previous_due",
-                        "total_payable",
-                        "amount_paid",
-                        "balance_due",
-                        "payment_date",
+                        "billing_month", "room_number", "rent_amount", "electricity_units",
+                        "light_bill", "previous_due", "total_payable", "amount_paid",
+                        "balance_due", "payment_date",
                     ]
                 ],
                 use_container_width=True,
@@ -783,7 +876,8 @@ with tab2:
         else:
             st.info(f"No payments recorded yet for **{picked_tenant}**.")
 
-# --- TAB 3: RENT & LIGHT BILL ANALYSIS + CLASS BREAKDOWN + MULTI-YEAR ---
+
+# --- TAB 3: RENT & LIGHT BILL ANALYSIS + INDIAN FINANCIAL YEAR (APR–MAR) ---
 with tab3:
     st.subheader(f"📊 Rent & Light Bill Analysis — {calendar.month_name[month_choice]} {year_choice}")
 
@@ -791,34 +885,22 @@ with tab3:
     merged = rooms_df.merge(
         month_payments[
             [
-                "room_id",
-                "prev_reading",
-                "curr_reading",
-                "electricity_units",
-                "light_bill",
-                "previous_due",
-                "total_payable",
-                "amount_paid",
-                "balance_due",
-                "payment_date",
+                "room_id", "prev_reading", "curr_reading", "electricity_units",
+                "light_bill", "previous_due", "total_payable", "amount_paid",
+                "balance_due", "payment_date",
             ]
         ],
         on="room_id",
         how="left",
     )
     for col in [
-        "prev_reading",
-        "curr_reading",
-        "electricity_units",
-        "light_bill",
-        "previous_due",
-        "total_payable",
-        "amount_paid",
-        "balance_due",
+        "prev_reading", "curr_reading", "electricity_units", "light_bill",
+        "previous_due", "total_payable", "amount_paid", "balance_due",
     ]:
-        merged[col] = merged[col].fillna(0.0)
+        merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
 
-    merged["is_logged"] = merged["payment_date"].notna()
+    merged["payment_date"] = merged["payment_date"].fillna("").astype(str).str.strip()
+    merged["is_logged"] = merged["payment_date"] != ""
     merged["status"] = merged.apply(
         lambda r: (
             "Not Paid"
@@ -833,7 +915,7 @@ with tab3:
     )
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Rooms Logged", f"{int(merged['is_logged'].sum())} / {len(merged)}")
+    k1.metric("Rooms Paid", f"{int(merged['is_logged'].sum())} / {len(merged)}")
     k2.metric("Fixed Rent Expected", f"₹{merged['base_rent'].sum():,.0f}")
     k3.metric("Light Bill Billed", f"₹{merged['light_bill'].sum():,.0f}")
     k4.metric("Total Collected", f"₹{merged['amount_paid'].sum():,.0f}")
@@ -843,7 +925,7 @@ with tab3:
         merged.groupby("room_class", as_index=False)
         .agg(
             Rooms=("room_number", "count"),
-            Logged_Rooms=("is_logged", "sum"),
+            Paid_Rooms=("is_logged", "sum"),
             Fixed_Rent_Expected=("base_rent", "sum"),
             Light_Bill_Units=("electricity_units", "sum"),
             Light_Bill_Amount=("light_bill", "sum"),
@@ -860,20 +942,10 @@ with tab3:
     st.dataframe(
         merged[
             [
-                "room_class",
-                "room_number",
-                "tenant_name",
-                "base_rent",
-                "prev_reading",
-                "curr_reading",
-                "electricity_units",
-                "light_bill",
-                "previous_due",
-                "total_payable",
-                "amount_paid",
-                "balance_due",
-                "status",
-                "payment_date",
+                "room_class", "room_number", "tenant_name", "base_rent",
+                "prev_reading", "curr_reading", "electricity_units", "light_bill",
+                "previous_due", "total_payable", "amount_paid", "balance_due",
+                "status", "payment_date",
             ]
         ],
         use_container_width=True,
@@ -889,12 +961,6 @@ with tab3:
 
     st.divider()
     st.subheader("📅 Financial Year Rent vs. Light Bill History (Apr–Mar)")
-
-    def get_financial_year(billing_month: str) -> str:
-        yr, mo = map(int, str(billing_month).split("-")[:2])
-        if mo >= 4:
-            return f"FY {yr}-{str(yr + 1)[-2:]}"
-        return f"FY {yr - 1}-{str(yr)[-2:]}"
 
     if not payments_df.empty:
         all_hist = payments_df.copy()
@@ -916,8 +982,8 @@ with tab3:
 
         current_fy = get_financial_year(selected_month)
         fy_list = sorted(all_hist["financial_year"].dropna().unique())
-        default_idx = fy_list.index(current_fy) if current_fy in fy_list else len(fy_list) - 1
-        selected_fy = st.selectbox("Select Financial Year to View", fy_list, index=default_idx)
+        default_fy_idx = fy_list.index(current_fy) if current_fy in fy_list else len(fy_list) - 1
+        selected_fy = st.selectbox("Select Financial Year to View", fy_list, index=default_fy_idx)
 
         st.markdown(f"### Month-by-Month Rent vs. Light Bill ({selected_fy})")
         fy_df = all_hist[all_hist["financial_year"] == selected_fy]
@@ -951,7 +1017,8 @@ with tab3:
     else:
         st.info("Once you record payments, your Financial Year rent and light bill history will appear here.")
 
-# --- TAB 4: EDIT ROOMS (AUTOMATICALLY LOGS TENANT CHANGES) ---
+
+# --- TAB 4: EDIT, ADD & DELETE ROOMS ---
 with tab4:
     st.subheader("✏️ Edit Rooms & Record Tenant Changes")
     st.caption(
@@ -971,58 +1038,49 @@ with tab4:
         new_name = st.text_input("Tenant Name", value=curr["tenant_name"])
         new_phone = st.text_input("Phone (with 91 country code)", value=str(curr["phone"]))
         move_date = st.date_input("Effective / Move-in Date (used if tenant changed)", value=today)
-        new_rent = st.number_input(
-            "Fixed Rent (₹)", min_value=0.0, value=float(curr["base_rent"]), step=100.0
-        )
+        new_rent = st.number_input("Fixed Rent (₹)", min_value=0.0, value=float(curr["base_rent"]), step=100.0)
         safe_due = max(1, min(int(float(curr["rent_due_day"])), 30))
-        new_due = st.number_input(
-            "Rent Due Day (1–30)", min_value=1, max_value=30, value=safe_due
-        )
-        new_dep = st.number_input(
-            "Security Deposit (₹)", min_value=0.0, value=float(curr["security_deposit"]), step=500.0
-        )
+        new_due = st.number_input("Rent Due Day (1–30)", min_value=1, max_value=30, value=safe_due)
+        new_dep = st.number_input("Security Deposit (₹)", min_value=0.0, value=float(curr["security_deposit"]), step=500.0)
         save_room = st.form_submit_button("Update Room Details", use_container_width=True)
 
         if save_room:
             old_name = str(curr["tenant_name"]).strip()
             cleaned_new_name = new_name.strip()
             cleaned_phone = new_phone.strip()
-            conn = get_conn()
-            cur = conn.cursor()
+
+            updated_rooms = rooms_df[ROOMS_COLS].copy()
+            r_mask = updated_rooms["room_id"] == int(edit_id)
+            if r_mask.any():
+                r_idx = updated_rooms[r_mask].index[0]
+                updated_rooms.loc[r_idx, [
+                    "room_number", "tenant_name", "phone",
+                    "base_rent", "rent_due_day", "security_deposit",
+                ]] = [
+                    new_room_no.strip(), cleaned_new_name, cleaned_phone,
+                    new_rent, int(new_due), new_dep,
+                ]
+            overwrite_sheet_df(ws_rooms, updated_rooms, ROOMS_COLS)
 
             if cleaned_new_name and cleaned_new_name.lower() != old_name.lower():
-                cur.execute(
-                    """UPDATE tenant_history
-                       SET move_out_date = ?
-                       WHERE room_id = ? AND move_out_date IS NULL""",
-                    (str(move_date), int(edit_id)),
-                )
-                cur.execute(
-                    """INSERT INTO tenant_history (room_id, tenant_name, phone, move_in_date, move_out_date)
-                       VALUES (?, ?, ?, ?, NULL)""",
-                    (int(edit_id), cleaned_new_name, cleaned_phone, str(move_date)),
-                )
+                updated_hist = hist_raw_df.copy()
+                h_mask = (updated_hist["room_id"] == int(edit_id)) & (updated_hist["move_out_date"] == "")
+                updated_hist.loc[h_mask, "move_out_date"] = str(move_date)
+                new_h = {
+                    "history_id": next_id(updated_hist, "history_id"),
+                    "room_id": int(edit_id),
+                    "tenant_name": cleaned_new_name,
+                    "phone": cleaned_phone,
+                    "move_in_date": str(move_date),
+                    "move_out_date": "",
+                }
+                updated_hist = pd.concat([updated_hist, pd.DataFrame([new_h])], ignore_index=True)
+                overwrite_sheet_df(ws_hist, updated_hist, HISTORY_COLS)
 
-            cur.execute(
-                """UPDATE rooms
-                   SET room_number=?, tenant_name=?, phone=?, base_rent=?, rent_due_day=?, security_deposit=?
-                   WHERE room_id=?""",
-                (
-                    new_room_no.strip(),
-                    cleaned_new_name,
-                    cleaned_phone,
-                    new_rent,
-                    int(new_due),
-                    new_dep,
-                    int(edit_id),
-                ),
-            )
-            conn.commit()
-            save_rooms_to_json(conn)
-            conn.close()
-            st.success(f"Room {new_room_no} updated!")
+            st.success(f"Room {new_room_no} updated in Google Sheets!")
             st.rerun()
-            st.divider()
+
+    st.divider()
     st.subheader("➕ Add New Room / Tenant")
     with st.form("add_room_form", clear_on_submit=True):
         a1, a2 = st.columns(2)
@@ -1038,29 +1096,44 @@ with tab4:
         if submit_add:
             if not add_room_no.strip() or not add_name.strip():
                 st.error("Please enter both a Room Number and a Tenant Name.")
+            elif add_room_no.strip() in rooms_df["room_number"].astype(str).tolist():
+                st.error(f"Room {add_room_no} already exists. Use Update Room Details above instead.")
             else:
-                conn = get_conn()
-                cur = conn.cursor()
-                try:
-                    cur.execute(
-                        """INSERT INTO rooms (room_number, tenant_name, phone, base_rent, rent_due_day, security_deposit)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        (add_room_no.strip(), add_name.strip(), add_phone.strip(), add_rent, int(add_due), add_dep),
-                    )
-                    new_rid = cur.lastrowid
-                    cur.execute(
-                        """INSERT INTO tenant_history (room_id, tenant_name, phone, move_in_date, move_out_date)
-                           VALUES (?, ?, ?, ?, NULL)""",
-                        (new_rid, add_name.strip(), add_phone.strip(), str(add_move_date)),
-                    )
-                    conn.commit()
-                    save_rooms_to_json(conn)
-                    st.success(f"Room {add_room_no} ({add_name}) added!")
-                    st.rerun()
-                except sqlite3.IntegrityError:
-                    st.error(f"Room {add_room_no} already exists. Use Update Room Details above instead.")
-                finally:
-                    conn.close()
+                new_rid = next_id(rooms_df, "room_id")
+                updated_rooms = pd.concat(
+                    [
+                        rooms_df[ROOMS_COLS],
+                        pd.DataFrame([{
+                            "room_id": new_rid,
+                            "room_number": add_room_no.strip(),
+                            "tenant_name": add_name.strip(),
+                            "phone": add_phone.strip(),
+                            "base_rent": add_rent,
+                            "rent_due_day": int(add_due),
+                            "security_deposit": add_dep,
+                        }]),
+                    ],
+                    ignore_index=True,
+                )
+                overwrite_sheet_df(ws_rooms, updated_rooms, ROOMS_COLS)
+
+                updated_hist = pd.concat(
+                    [
+                        hist_raw_df,
+                        pd.DataFrame([{
+                            "history_id": next_id(hist_raw_df, "history_id"),
+                            "room_id": new_rid,
+                            "tenant_name": add_name.strip(),
+                            "phone": add_phone.strip(),
+                            "move_in_date": str(add_move_date),
+                            "move_out_date": "",
+                        }]),
+                    ],
+                    ignore_index=True,
+                )
+                overwrite_sheet_df(ws_hist, updated_hist, HISTORY_COLS)
+                st.success(f"Room {add_room_no} ({add_name}) added to Google Sheets!")
+                st.rerun()
 
     st.divider()
     st.subheader("🗑️ Delete / Remove Tenant or Room")
@@ -1080,34 +1153,22 @@ with tab4:
 
     d1, d2 = st.columns(2)
     if d1.button("🚪 Remove Tenant (Mark Vacant)", use_container_width=True):
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute(
-            """UPDATE tenant_history
-               SET move_out_date = ?
-               WHERE room_id = ? AND move_out_date IS NULL""",
-            (str(move_out_dt), int(del_id)),
-        )
-        cur.execute(
-            """UPDATE rooms
-               SET tenant_name = 'Vacant', phone = ''
-               WHERE room_id = ?""",
-            (int(del_id),),
-        )
-        conn.commit()
-        save_rooms_to_json(conn)
-        conn.close()
+        updated_hist = hist_raw_df.copy()
+        h_mask = (updated_hist["room_id"] == int(del_id)) & (updated_hist["move_out_date"] == "")
+        updated_hist.loc[h_mask, "move_out_date"] = str(move_out_dt)
+        overwrite_sheet_df(ws_hist, updated_hist, HISTORY_COLS)
+
+        updated_rooms = rooms_df[ROOMS_COLS].copy()
+        r_mask = updated_rooms["room_id"] == int(del_id)
+        updated_rooms.loc[r_mask, ["tenant_name", "phone"]] = ["Vacant", ""]
+        overwrite_sheet_df(ws_rooms, updated_rooms, ROOMS_COLS)
+
         st.success(f"Room {del_room_no} marked Vacant. Past history is saved!")
         st.rerun()
 
     if d2.button("🗑️ Delete Room Permanently", use_container_width=True):
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("DELETE FROM payments WHERE room_id = ?", (int(del_id),))
-        cur.execute("DELETE FROM tenant_history WHERE room_id = ?", (int(del_id),))
-        cur.execute("DELETE FROM rooms WHERE room_id = ?", (int(del_id),))
-        conn.commit()
-        save_rooms_to_json(conn)
-        conn.close()
+        overwrite_sheet_df(ws_pay, pay_raw_df[pay_raw_df["room_id"] != int(del_id)], PAYMENTS_COLS)
+        overwrite_sheet_df(ws_hist, hist_raw_df[hist_raw_df["room_id"] != int(del_id)], HISTORY_COLS)
+        overwrite_sheet_df(ws_rooms, rooms_df[ROOMS_COLS][rooms_df["room_id"] != int(del_id)], ROOMS_COLS)
         st.warning(f"Room {del_room_no} and its records were permanently deleted.")
         st.rerun()

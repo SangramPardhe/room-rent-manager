@@ -144,7 +144,12 @@ def get_room_class(room_number: str) -> str:
     if n in (10, 11, 12, 13):
         return "Class C (₹2,500)"
     return "Other"
-
+def format_wa_phone(raw_phone: str) -> str:
+    """Keeps digits only and auto-adds 91 if it's a 10-digit Indian mobile number."""
+    digits = "".join(ch for ch in str(raw_phone) if ch.isdigit())
+    if len(digits) == 10:
+        return f"91{digits}"
+    return digits
 
 def get_safe_due_day(raw_value, year: int, month: int) -> int:
     last_day = calendar.monthrange(year, month)[1]
@@ -201,21 +206,19 @@ def get_spreadsheet():
 
 def get_or_create_ws(sh, title: str, headers: list[str]):
     try:
-        ws = sh.worksheet(title)
+        return sh.worksheet(title)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=title, rows=1000, cols=len(headers) + 2)
         ws.append_row(headers, value_input_option="USER_ENTERED")
         return ws
 
-    existing_headers = ws.row_values(1)
-    if not existing_headers:
-        ws.append_row(headers, value_input_option="USER_ENTERED")
-    return ws
-
 
 def read_sheet_df(ws, expected_cols: list[str]) -> pd.DataFrame:
     values = ws.get_all_values()
-    if len(values) <= 1:
+    if not values:
+        ws.append_row(expected_cols, value_input_option="USER_ENTERED")
+        return pd.DataFrame(columns=expected_cols)
+    if len(values) == 1:
         return pd.DataFrame(columns=expected_cols)
 
     headers = [h.strip() for h in values[0]]
@@ -236,7 +239,8 @@ def overwrite_sheet_df(ws, df: pd.DataFrame, expected_cols: list[str]):
     rows = [expected_cols] + out.astype(str).values.tolist()
     ws.clear()
     ws.update("A1", rows, value_input_option="USER_ENTERED")
-
+    if "load_all_data_cached" in globals():
+        load_all_data_cached.clear()
 
 def cast_dataframes(rooms_raw: pd.DataFrame, pay_raw: pd.DataFrame, hist_raw: pd.DataFrame):
     rooms_df = rooms_raw.copy()
@@ -384,6 +388,7 @@ with st.sidebar:
     st.divider()
     st.header("Backup & Controls")
     if st.button("🔄 Refresh from Google Sheet", use_container_width=True):
+        load_all_data_cached.clear()
         st.rerun()
 
     st.download_button(
@@ -794,7 +799,7 @@ with tab1:
                     f"+ Rent ₹{base_rent:,.0f} + Prev Due/Advance ₹{prev_due_input:,.0f} "
                     f"= Total ₹{total_payable:,.0f}. Please confirm once paid."
                 )
-                wa_link = f"https://wa.me/{room['phone']}?text={quote(msg)}"
+                wa_link = f"https://wa.me/{format_wa_phone(room['phone'])}?text={quote(msg)}"
                 c5.link_button("WhatsApp", wa_link, use_container_width=True)
 
 

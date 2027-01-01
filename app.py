@@ -371,7 +371,7 @@ rooms_df["room_class"] = rooms_df["room_number"].apply(get_room_class)
 
 
 # --- 5. APP TITLE & SIDEBAR ---
-st.title("🏠 Room Rent & Light Bill Manager")
+st.title("🏠 Navnath Bhavan")
 today = date.today()
 
 with st.sidebar:

@@ -142,7 +142,7 @@ def get_room_class(room_number: str, rooms_df: pd.DataFrame = None) -> str:
         cls_name = "Class A"
     elif n in (7, 8, 9):
         cls_name = "Class B"
-    elif n in (10, 11, 12):
+    elif n in (10, 11, 12,13):
         cls_name = "Class C"
     else:
         return "Other"
@@ -484,6 +484,7 @@ with tab1:
     s3.metric("🟢 Upcoming", upcoming_count)
     s4.metric("✅ Paid / Logged", f"{paid_count} / {len(rooms_df)}")
 
+     
     # --- QUICK METER READING ENTRY (EDITABLE LAST + CURRENT, SAVES DIRECTLY TO GOOGLE SHEET) ---
     with st.expander("⚡ Quick Meter Reading Entry (All Rooms at Once)", expanded=False):
         st.caption(
@@ -657,6 +658,8 @@ with tab1:
         "Enter **This Month Reading** and **Amount Paid Today**. "
         "Positive balance adds to next month; negative balance (extra paid) subtracts as advance next month."
     )
+
+    
 # --- ROOM CARDS ---
     for _, room in rooms_df.iterrows():
         rid = int(room["room_id"])
@@ -917,8 +920,27 @@ with tab1:
                 )
                 wa_link = f"https://wa.me/{format_wa_phone(room['phone'])}?text={quote(msg)}"
                 c5.link_button("WhatsApp", wa_link, use_container_width=True)
+                
+            st.dataframe(
+                pd.concat([summary_df[final_cols], totals_row[final_cols]], ignore_index=True),
+                hide_index=True,
+                use_container_width=True,
+            )
 
+            
+            st.divider()
+            st.subheader(f"Total Collection Summary ({selected_month})")
 
+            total_rent = summary_df["Rent (₹)"].sum()
+            total_light = summary_df["Light Bill (₹)"].sum()
+            total_prev_due = summary_df["Prev Due / Adv (₹)"].sum()
+            total_to_collect = total_rent + total_light + total_prev_due
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Fixed Rent", f"₹{total_rent:,.0f}")
+            m2.metric("Light Bill", f"₹{total_light:,.0f}")
+            m3.metric("Prev Due / Adv", f"₹{total_prev_due:,.0f}")
+            m4.metric("Total to Collect", f"₹{total_to_collect:,.0f}")
 # --- TAB 2: PARTICULAR ROOM ANALYSIS & TENANT CHANGE HISTORY ---
 with tab2:
     st.subheader("🔍 Particular Room Analysis & Tenant History")

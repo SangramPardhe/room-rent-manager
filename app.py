@@ -498,6 +498,12 @@ with tab1:
                 "This Month Reading": curr_r,
             })
 
+        def _to_float(val):
+            try:
+                return float(str(val).replace(",", "").strip())
+            except (ValueError, TypeError):
+                return 0.0
+
         quick_df = pd.DataFrame(quick_rows)
         edited_quick = st.data_editor(
             quick_df,
@@ -508,13 +514,56 @@ with tab1:
         )
 
         if not edited_quick.empty and {"This Month Reading", "Last Reading"}.issubset(edited_quick.columns):
-            edited_quick["Last Reading"] = pd.to_numeric(edited_quick["Last Reading"], errors="coerce").fillna(0.0)
-            edited_quick["This Month Reading"] = pd.to_numeric(edited_quick["This Month Reading"], errors="coerce").fillna(0.0)
+            edited_quick["Last Reading"] = edited_quick["Last Reading"].apply(_to_float)
+            edited_quick["This Month Reading"] = edited_quick["This Month Reading"].apply(_to_float)
             edited_quick["Units"] = (edited_quick["This Month Reading"] - edited_quick["Last Reading"]).clip(lower=0.0)
             edited_quick["Light Bill (₹)"] = edited_quick["Units"] * DEFAULT_RATE
 
+            # Add Fixed Rent (only from 2027-01 onwards) and Prev Due / Advance
+            if selected_month < "2027-01":
+                edited_quick["Rent (₹)"] = 0.0
+            else:
+                rent_map = {
+                    str(r["room_id"]): _to_float(r.get("base_rent", 0))
+                    for _, r in rooms_df.iterrows()
+                }
+                edited_quick["Rent (₹)"] = edited_quick["room_id"].astype(str).map(rent_map).fillna(0.0)
+
+            if "Prev Due / Adv (₹)" in edited_quick.columns:
+                edited_quick["Prev Due / Adv (₹)"] = edited_quick["Prev Due / Adv (₹)"].apply(_to_float)
+            else:
+                prev_due_map = {}
+                for _, r in rooms_df.iterrows():
+                    rid_str = str(r["room_id"])
+                    earlier = payments_df[
+                        (payments_df["room_id"].astype(str) == rid_str)
+                        & (payments_df["billing_month"].astype(str) < str(selected_month))
+                    ]
+                    if not earlier.empty:
+                        prev_due_map[rid_str] = _to_float(earlier.sort_values("billing_month").iloc[-1]["balance_due"])
+                    else:
+                        prev_due_map[rid_str] = 0.0
+                edited_quick["Prev Due / Adv (₹)"] = edited_quick["room_id"].astype(str).map(prev_due_map).fillna(0.0)
+
+            edited_quick["Total to Take (₹)"] = (
+                edited_quick["Rent (₹)"]
+                + edited_quick["Light Bill (₹)"]
+                + edited_quick["Prev Due / Adv (₹)"]
+            ).clip(lower=0.0)
+
+            display_cols = [
+                "Room",
+                "Tenant",
+                "Last Reading",
+                "This Month Reading",
+                "Units",
+                "Light Bill (₹)",
+                "Rent (₹)",
+                "Prev Due / Adv (₹)",
+                "Total to Take (₹)",
+            ]
             st.dataframe(
-                edited_quick[["Room", "Tenant", "Last Reading", "This Month Reading", "Units", "Light Bill (₹)"]],
+                edited_quick[display_cols],
                 hide_index=True,
                 use_container_width=True,
             )

@@ -703,18 +703,35 @@ with tab1:
                     st.info(f"Payment undone for Room {rno}. Meter readings & light bill are kept safe!")
                     st.rerun()
             else:
+                def _to_float(val):
+                    try:
+                        return float(str(val).replace(",", "").strip())
+                    except (ValueError, TypeError):
+                        return 0.0
+
+                # 1. Auto-fetch latest balance_due from the most recent earlier month
+                earlier_rows = payments_df[
+                    (payments_df["room_id"].astype(str) == str(rid))
+                    & (payments_df["billing_month"].astype(str) < str(selected_month))
+                ].copy()
+                if not earlier_rows.empty:
+                    earlier_rows = earlier_rows.sort_values("billing_month")
+                    carried_prev_due = _to_float(earlier_rows.iloc[-1]["balance_due"])
+                else:
+                    carried_prev_due = 0.0
+
+                # 2. Set defaults from current row OR fall back to auto-carried values
                 if has_reading_row:
                     rec = month_rec.iloc[0]
-                    default_prev = float(rec["prev_reading"])
-                    default_curr = float(rec["curr_reading"])
-                    auto_prev_due = float(rec["previous_due"])
+                    saved_prev = _to_float(rec["prev_reading"])
+                    default_prev = saved_prev if saved_prev > 0 else float(auto_prev_reading)
+                    default_curr = _to_float(rec["curr_reading"])
+                    saved_prev_due = _to_float(rec["previous_due"])
+                    auto_prev_due = saved_prev_due if saved_prev_due != 0 else carried_prev_due
                 else:
-                    default_prev = float(st.session_state.get(f"prev_{rid}_{selected_month}", auto_prev_reading))
-                    default_curr = float(st.session_state.get(f"curr_{rid}_{selected_month}", default_prev))
-                    prev_m_rec = payments_df[
-                        (payments_df["room_id"] == rid) & (payments_df["billing_month"] == prev_m_str)
-                    ]
-                    auto_prev_due = float(prev_m_rec.iloc[0]["balance_due"]) if not prev_m_rec.empty else base_rent
+                    default_prev = float(auto_prev_reading)
+                    default_curr = float(default_prev)
+                    auto_prev_due = carried_prev_due
 
                 prev_input = c2.number_input(
                     "Last Month Reading",
@@ -750,7 +767,6 @@ with tab1:
                     key=f"paid_amt_{rid}_{selected_month}",
                 )
                 balance_left = total_payable - amount_paid_input
-
                 # Show Total to Take right inside the card after all inputs are calculated
                 st.info(
                     f"💰 **Total to Take:** **₹{total_payable:,.0f}** "

@@ -1171,7 +1171,68 @@ with tab3:
         )
     else:
         st.info("Once you record payments, your Financial Year rent and light bill history will appear here.")
+    st.divider()
+    st.subheader(f"Grand Total Summary ({selected_month})")
 
+    def _to_float_safe(val):
+        try:
+            return float(str(val).replace(",", "").strip())
+        except (ValueError, TypeError):
+            return 0.0
+
+    sheet_month_df = payments_df[
+        payments_df["billing_month"].astype(str) == str(selected_month)
+    ].copy()
+
+    if not sheet_month_df.empty:
+        sheet_month_df["Rent (₹)"] = sheet_month_df["rent_amount"].apply(_to_float_safe)
+        sheet_month_df["Light Bill (₹)"] = sheet_month_df["light_bill"].apply(_to_float_safe)
+        sheet_month_df["Prev Balance (₹)"] = sheet_month_df["previous_due"].apply(_to_float_safe)
+        sheet_month_df["Total Collection (₹)"] = (
+            sheet_month_df["Rent (₹)"]
+            + sheet_month_df["Prev Balance (₹)"]
+            + sheet_month_df["Light Bill (₹)"]
+        )
+        sheet_month_df["Amount Paid (₹)"] = sheet_month_df["amount_paid"].apply(_to_float_safe)
+        sheet_month_df["Remaining (₹)"] = sheet_month_df["balance_due"].apply(_to_float_safe)
+
+        # Add Room number and Tenant name from rooms_df if available
+        room_map = rooms_df.set_index(rooms_df["room_id"].astype(str))["room_number"].to_dict()
+        sheet_month_df["Room"] = sheet_month_df["room_id"].astype(str).map(room_map).fillna(sheet_month_df["room_id"].astype(str))
+        sheet_month_df["Tenant"] = sheet_month_df["tenant_name_snapshot"].astype(str)
+
+        display_cols = [
+            "Room",
+            "Tenant",
+            "Rent (₹)",
+            "Prev Balance (₹)",
+            "Light Bill (₹)",
+            "Total Collection (₹)",
+            "Amount Paid (₹)",
+            "Remaining (₹)",
+        ]
+        st.dataframe(
+            sheet_month_df[display_cols],
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        total_rent = sheet_month_df["Rent (₹)"].sum()
+        total_light = sheet_month_df["Light Bill (₹)"].sum()
+        total_prev_due = sheet_month_df["Prev Balance (₹)"].sum()
+        total_to_collect = sheet_month_df["Total Collection (₹)"].sum()
+        total_paid = sheet_month_df["Amount Paid (₹)"].sum()
+        total_balance = sheet_month_df["Remaining (₹)"].sum()
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Fixed Rent", f"₹{total_rent:,.0f}")
+        m2.metric("Prev Balance", f"₹{total_prev_due:,.0f}")
+        m3.metric("Light Bill", f"₹{total_light:,.0f}")
+        m4.metric("Total Collection", f"₹{total_to_collect:,.0f}")
+        m5.metric("Already Paid", f"₹{total_paid:,.0f}")
+        m6.metric("Remaining", f"₹{total_balance:,.0f}")
+    else:
+        st.info(f"No saved sheet records found for {selected_month} yet.")
 
 # --- TAB 4: EDIT, ADD & DELETE ROOMS ---
 with tab4:
@@ -1327,34 +1388,3 @@ with tab4:
         overwrite_sheet_df(ws_rooms, rooms_df[ROOMS_COLS][rooms_df["room_id"] != int(del_id)], ROOMS_COLS)
         st.warning(f"Room {del_room_no} and its records were permanently deleted.")
         st.rerun()
-
-    st.divider()
-    st.subheader(f"Grand Total Summary ({selected_month})")
-
-    def _to_float_safe(val):
-        try:
-            return float(str(val).replace(",", "").strip())
-        except (ValueError, TypeError):
-            return 0.0
-
-    sheet_month_df = payments_df[
-        payments_df["billing_month"].astype(str) == str(selected_month)
-    ].copy()
-
-    if not sheet_month_df.empty:
-        total_rent = sheet_month_df["rent_amount"].apply(_to_float_safe).sum()
-        total_light = sheet_month_df["light_bill"].apply(_to_float_safe).sum()
-        total_prev_due = sheet_month_df["previous_due"].apply(_to_float_safe).sum()
-        total_to_collect = sheet_month_df["total_payable"].apply(_to_float_safe).sum()
-        total_paid = sheet_month_df["amount_paid"].apply(_to_float_safe).sum()
-        total_balance = sheet_month_df["balance_due"].apply(_to_float_safe).sum()
-
-        m1, m2, m3, m4, m5, m6 = st.columns(6)
-        m1.metric("Fixed Rent", f"₹{total_rent:,.0f}")
-        m2.metric("Light Bill", f"₹{total_light:,.0f}")
-        m3.metric("Prev Due / Adv", f"₹{total_prev_due:,.0f}")
-        m4.metric("Total to Collect", f"₹{total_to_collect:,.0f}")
-        m5.metric("Already Paid", f"₹{total_paid:,.0f}")
-        m6.metric("Remaining", f"₹{total_balance:,.0f}")
-    else:
-        st.info(f"No saved sheet records found for {selected_month} yet.")        

@@ -661,15 +661,13 @@ with tab1:
 
     
 # --- ROOM CARDS ---
-    for _, room in rooms_df.iterrows():
-        rid = int(room["room_id"])
-        rno = room["room_number"]
-        # --- ROOM CARDS ---
+    room_totals = []
+
     for _, room in rooms_df.iterrows():
         rid = int(room["room_id"])
         rno = room["room_number"]
 
-        # REPLACE the old `base_rent = float(room["base_rent"])` line with this:
+        # Fixed Rent: ₹0 before 2027-01, live base_rent from 2027-01 onwards
         if selected_month < "2027-01":
             base_rent = 0.0
         else:
@@ -683,11 +681,6 @@ with tab1:
                 ]
                 if not prev_rent_recs.empty:
                     base_rent = float(prev_rent_recs.iloc[0]["rent_amount"])
-
-        # (Keep the rest of your loop below this exactly as it is!)
-        month_rec = payments_df[
-            (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)
-        ]
 
         month_rec = payments_df[
             (payments_df["room_id"] == rid) & (payments_df["billing_month"] == selected_month)
@@ -770,6 +763,17 @@ with tab1:
                         overwrite_sheet_df(ws_pay, updated_pay, PAYMENTS_COLS)
                     st.info(f"Payment undone for Room {rno}. Meter readings & light bill are kept safe!")
                     st.rerun()
+
+                room_totals.append({
+                    "Room": rno,
+                    "Tenant": room["tenant_name"],
+                    "Rent (₹)": base_rent,
+                    "Light Bill (₹)": lb_val,
+                    "Prev Due / Adv (₹)": prev_due_val,
+                    "Total to Take (₹)": base_rent + lb_val + prev_due_val,
+                    "Amount Paid (₹)": paid_val,
+                    "Balance Due (₹)": bal_val,
+                })
             else:
                 def _to_float(val):
                     try:
@@ -835,7 +839,7 @@ with tab1:
                     key=f"paid_amt_{rid}_{selected_month}",
                 )
                 balance_left = total_payable - amount_paid_input
-                # Show Total to Take right inside the card after all inputs are calculated
+
                 st.info(
                     f"💰 **Total to Take:** **₹{total_payable:,.0f}** "
                     f"*(Rent ₹{base_rent:,.0f} + Light ₹{light_bill_calc:,.0f} + Prev Due/Adv ₹{prev_due_input:,.0f})*  |  "
@@ -920,26 +924,19 @@ with tab1:
                 )
                 wa_link = f"https://wa.me/{format_wa_phone(room['phone'])}?text={quote(msg)}"
                 c5.link_button("WhatsApp", wa_link, use_container_width=True)
-                
-            st.dataframe(
-                edited_quick[display_cols],
-                hide_index=True,
-                use_container_width=True,
-            )
 
-            st.divider()
-            st.subheader(f"Total Collection Summary ({selected_month})")
+                room_totals.append({
+                    "Room": rno,
+                    "Tenant": room["tenant_name"],
+                    "Rent (₹)": base_rent,
+                    "Light Bill (₹)": light_bill_calc,
+                    "Prev Due / Adv (₹)": prev_due_input,
+                    "Total to Take (₹)": total_payable,
+                    "Amount Paid (₹)": amount_paid_input,
+                    "Balance Due (₹)": balance_left,
+                })
 
-            total_rent = edited_quick["Rent (₹)"].sum()
-            total_light = edited_quick["Light Bill (₹)"].sum()
-            total_prev_due = edited_quick["Prev Due / Adv (₹)"].sum()
-            total_to_collect = total_rent + total_light + total_prev_due
-
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Fixed Rent", f"₹{total_rent:,.0f}")
-            m2.metric("Light Bill", f"₹{total_light:,.0f}")
-            m3.metric("Prev Due / Adv", f"₹{total_prev_due:,.0f}")
-            m4.metric("Total to Collect", f"₹{total_to_collect:,.0f}")
+   
 # --- TAB 2: PARTICULAR ROOM ANALYSIS & TENANT CHANGE HISTORY ---
 with tab2:
     st.subheader("🔍 Particular Room Analysis & Tenant History")
@@ -1330,3 +1327,34 @@ with tab4:
         overwrite_sheet_df(ws_rooms, rooms_df[ROOMS_COLS][rooms_df["room_id"] != int(del_id)], ROOMS_COLS)
         st.warning(f"Room {del_room_no} and its records were permanently deleted.")
         st.rerun()
+
+    st.divider()
+    st.subheader(f"Grand Total Summary ({selected_month})")
+
+    def _to_float_safe(val):
+        try:
+            return float(str(val).replace(",", "").strip())
+        except (ValueError, TypeError):
+            return 0.0
+
+    sheet_month_df = payments_df[
+        payments_df["billing_month"].astype(str) == str(selected_month)
+    ].copy()
+
+    if not sheet_month_df.empty:
+        total_rent = sheet_month_df["rent_amount"].apply(_to_float_safe).sum()
+        total_light = sheet_month_df["light_bill"].apply(_to_float_safe).sum()
+        total_prev_due = sheet_month_df["previous_due"].apply(_to_float_safe).sum()
+        total_to_collect = sheet_month_df["total_payable"].apply(_to_float_safe).sum()
+        total_paid = sheet_month_df["amount_paid"].apply(_to_float_safe).sum()
+        total_balance = sheet_month_df["balance_due"].apply(_to_float_safe).sum()
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Fixed Rent", f"₹{total_rent:,.0f}")
+        m2.metric("Light Bill", f"₹{total_light:,.0f}")
+        m3.metric("Prev Due / Adv", f"₹{total_prev_due:,.0f}")
+        m4.metric("Total to Collect", f"₹{total_to_collect:,.0f}")
+        m5.metric("Already Paid", f"₹{total_paid:,.0f}")
+        m6.metric("Remaining", f"₹{total_balance:,.0f}")
+    else:
+        st.info(f"No saved sheet records found for {selected_month} yet.")        

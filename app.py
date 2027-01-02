@@ -132,25 +132,41 @@ st.markdown(
 
 
 # --- 3. HELPER FUNCTIONS ---
-def get_room_class(room_number: str) -> str:
+def get_room_class(room_number: str, rooms_df: pd.DataFrame = None) -> str:
     try:
         n = int(str(room_number).strip())
     except Exception:
         return "Other"
+
     if n in (1, 2, 3):
-        return "Class A (₹3,000)"
-    if n in (7, 8, 9):
-        return "Class B (₹2,000)"
-    if n in (10, 11, 12, 13):
-        return "Class C (₹2,500)"
-    return "Other"
+        cls_name = "Class A"
+    elif n in (7, 8, 9):
+        cls_name = "Class B"
+    elif n in (10, 11, 12):
+        cls_name = "Class C"
+    else:
+        return "Other"
+
+    # Fetch live rent amount from Google Sheet (rooms_df) if provided
+    if rooms_df is not None and not rooms_df.empty and "base_rent" in rooms_df.columns:
+        match = rooms_df[rooms_df["room_id"].astype(str).str.strip() == str(n)]
+        if not match.empty:
+            raw_rent = str(match.iloc[0]["base_rent"]).replace(",", "").strip()
+            try:
+                rent_val = float(raw_rent)
+                return f"{cls_name} (₹{rent_val:,.0f})"
+            except (ValueError, TypeError):
+                pass
+
+    return cls_name
+
+
 def format_wa_phone(raw_phone: str) -> str:
     """Keeps digits only and auto-adds 91 if it's a 10-digit Indian mobile number."""
     digits = "".join(ch for ch in str(raw_phone) if ch.isdigit())
     if len(digits) == 10:
         return f"91{digits}"
     return digits
-
 def get_safe_due_day(raw_value, year: int, month: int) -> int:
     last_day = calendar.monthrange(year, month)[1]
     val = int(float(raw_value)) if pd.notna(raw_value) and str(raw_value).strip() != "" else 1

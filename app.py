@@ -922,18 +922,17 @@ with tab1:
                 c5.link_button("WhatsApp", wa_link, use_container_width=True)
                 
             st.dataframe(
-                pd.concat([summary_df[final_cols], totals_row[final_cols]], ignore_index=True),
+                edited_quick[display_cols],
                 hide_index=True,
                 use_container_width=True,
             )
 
-            
             st.divider()
             st.subheader(f"Total Collection Summary ({selected_month})")
 
-            total_rent = summary_df["Rent (₹)"].sum()
-            total_light = summary_df["Light Bill (₹)"].sum()
-            total_prev_due = summary_df["Prev Due / Adv (₹)"].sum()
+            total_rent = edited_quick["Rent (₹)"].sum()
+            total_light = edited_quick["Light Bill (₹)"].sum()
+            total_prev_due = edited_quick["Prev Due / Adv (₹)"].sum()
             total_to_collect = total_rent + total_light + total_prev_due
 
             m1, m2, m3, m4 = st.columns(4)
